@@ -10,6 +10,7 @@
 
 #include <app/Application.h>
 #include <app/ApplicationEvent.h>
+#include <graphics/format/BC7Codec.h>
 #include <graphics/format/JPEG.h>
 #include <graphics/format/PNG.h>
 #include <graphics/utils/ImageDataUtil.h>
@@ -655,6 +656,20 @@ namespace lime {
 	HL_PRIM double HL_NAME(hl_data_pointer_offset) (double pointer, int offset) {
 
 		return (uintptr_t)pointer + offset;
+
+	}
+
+
+	int lime_bc7_encode (double source, double destination, int width, int height, int quality, int threads) {
+
+		return BC7Encode ((const uint8_t*)(uintptr_t)source, (uint8_t*)(uintptr_t)destination, width, height, quality, threads);
+
+	}
+
+
+	int lime_bc7_decode (double source, double destination, int width, int height, int threads) {
+
+		return BC7Decode ((const uint8_t*)(uintptr_t)source, (uint8_t*)(uintptr_t)destination, width, height, threads);
 
 	}
 
@@ -3864,6 +3879,8 @@ namespace lime {
 	}
 
 
+	DEFINE_PRIME6 (lime_bc7_encode);
+	DEFINE_PRIME5 (lime_bc7_decode);
 	DEFINE_PRIME0 (lime_application_create);
 	DEFINE_PRIME2v (lime_application_event_manager_register);
 	DEFINE_PRIME1 (lime_application_exec);

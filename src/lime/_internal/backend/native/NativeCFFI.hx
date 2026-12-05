@@ -122,6 +122,10 @@ class NativeCFFI
 
 	@:cffi private static function lime_bytes_read_file(path:String, bytes:Dynamic):Dynamic;
 
+	@:cffi private static function lime_bc7_encode(source:Float, destination:Float, width:Int, height:Int, quality:Int, threads:Int):Int;
+
+	@:cffi private static function lime_bc7_decode(source:Float, destination:Float, width:Int, height:Int, threads:Int):Int;
+
 	@:cffi private static function lime_cffi_get_native_pointer(ptr:Dynamic):Float;
 
 	@:cffi private static function lime_clipboard_event_manager_register(callback:Dynamic, eventObject:Dynamic):Void;
@@ -448,6 +452,10 @@ class NativeCFFI
 		"lime_bytes_get_data_pointer_offset", "oid", false));
 	private static var lime_bytes_read_file = new cpp.Callable<String->cpp.Object->cpp.Object>(cpp.Prime._loadPrime("lime", "lime_bytes_read_file", "soo",
 		false));
+	private static var lime_bc7_encode = new cpp.Callable<Float->Float->Int->Int->Int->Int->Int>(cpp.Prime._loadPrime("lime", "lime_bc7_encode",
+		"ddiiiii", false));
+	private static var lime_bc7_decode = new cpp.Callable<Float->Float->Int->Int->Int->Int>(cpp.Prime._loadPrime("lime", "lime_bc7_decode",
+		"ddiiii", false));
 	private static var lime_cffi_get_native_pointer = new cpp.Callable<cpp.Object->Float>(cpp.Prime._loadPrime("lime", "lime_cffi_get_native_pointer", "od",
 		false));
 	private static var lime_clipboard_event_manager_register = new cpp.Callable<cpp.Object->cpp.Object->cpp.Void>(cpp.Prime._loadPrime("lime",
