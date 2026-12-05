@@ -95,6 +95,46 @@
 		<file name="src/graphics/format/bc7/bc7enc.cpp" />
 		<file name="src/graphics/format/bc7/bc7decomp.cpp" />
 
+		<!-- ASTC texture codec (arm astcenc, Apache-2.0, see LICENSE.txt in
+		     src/graphics/format/astc). This is the mobile counterpart of BC7: a
+		     4x4 ASTC block is also 16 bytes, so a compressed payload is the same
+		     w*h bytes in either format and the engine only has to carry the GL
+		     enum next to it. Built on every platform because the desktop build
+		     is the only place the encoder can be exercised cheaply. -->
+		<file name="src/graphics/format/ASTCCodec.cpp" />
+		<file name="src/graphics/format/astc/astcenc_averages_and_directions.cpp" />
+		<file name="src/graphics/format/astc/astcenc_block_sizes.cpp" />
+		<file name="src/graphics/format/astc/astcenc_color_quantize.cpp" />
+		<file name="src/graphics/format/astc/astcenc_color_unquantize.cpp" />
+		<file name="src/graphics/format/astc/astcenc_compress_symbolic.cpp" />
+		<file name="src/graphics/format/astc/astcenc_compute_variance.cpp" />
+		<file name="src/graphics/format/astc/astcenc_decompress_symbolic.cpp" />
+		<file name="src/graphics/format/astc/astcenc_diagnostic_trace.cpp" />
+		<file name="src/graphics/format/astc/astcenc_entry.cpp" />
+		<file name="src/graphics/format/astc/astcenc_find_best_partitioning.cpp" />
+		<file name="src/graphics/format/astc/astcenc_ideal_endpoints_and_weights.cpp" />
+		<file name="src/graphics/format/astc/astcenc_image.cpp" />
+		<file name="src/graphics/format/astc/astcenc_integer_sequence.cpp" />
+		<file name="src/graphics/format/astc/astcenc_mathlib.cpp" />
+		<file name="src/graphics/format/astc/astcenc_mathlib_softfloat.cpp" />
+		<file name="src/graphics/format/astc/astcenc_partition_tables.cpp" />
+		<file name="src/graphics/format/astc/astcenc_percentile_tables.cpp" />
+		<file name="src/graphics/format/astc/astcenc_pick_best_endpoint_format.cpp" />
+		<file name="src/graphics/format/astc/astcenc_quantization.cpp" />
+		<file name="src/graphics/format/astc/astcenc_symbolic_physical.cpp" />
+		<file name="src/graphics/format/astc/astcenc_weight_align.cpp" />
+		<file name="src/graphics/format/astc/astcenc_weight_quant_xfer_tables.cpp" />
+
+		<!-- astcenc only auto-detects NEON (aarch64) and GCC-style SSE macros;
+		     MSVC never defines __SSE2__, so ask for the 4-wide SSE2 backend
+		     explicitly. Every x64 CPU has SSE2, and /arch:SSE2 is the MSVC
+		     x86 default. -->
+		<section if="windows">
+			<section unless="HXCPP_X86">
+				<compilerflag value="-DASTCENC_SSE=20" />
+			</section>
+		</section>
+
 		<section if="LIME_CAIRO">
 
 			<compilerflag value="-I${NATIVE_TOOLKIT_PATH}/cairo/include" />

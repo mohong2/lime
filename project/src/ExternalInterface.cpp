@@ -10,6 +10,7 @@
 
 #include <app/Application.h>
 #include <app/ApplicationEvent.h>
+#include <graphics/format/ASTCCodec.h>
 #include <graphics/format/BC7Codec.h>
 #include <graphics/format/JPEG.h>
 #include <graphics/format/PNG.h>
@@ -670,6 +671,34 @@ namespace lime {
 	int lime_bc7_decode (double source, double destination, int width, int height, int threads) {
 
 		return BC7Decode ((const uint8_t*)(uintptr_t)source, (uint8_t*)(uintptr_t)destination, width, height, threads);
+
+	}
+
+
+	int lime_astc_encode (double source, double destination, int width, int height, int effort, int threads) {
+
+		return ASTCEncode ((const uint8_t*)(uintptr_t)source, (uint8_t*)(uintptr_t)destination, width, height, effort, threads);
+
+	}
+
+
+	int lime_astc_decode (double source, double destination, int width, int height, int threads) {
+
+		return ASTCDecode ((const uint8_t*)(uintptr_t)source, (uint8_t*)(uintptr_t)destination, width, height, threads);
+
+	}
+
+
+	int lime_astc_last_error () {
+
+		return ASTCLastError ();
+
+	}
+
+
+	int lime_astc_ready () {
+
+		return ASTCReady ();
 
 	}
 
@@ -3881,6 +3910,10 @@ namespace lime {
 
 	DEFINE_PRIME6 (lime_bc7_encode);
 	DEFINE_PRIME5 (lime_bc7_decode);
+	DEFINE_PRIME6 (lime_astc_encode);
+	DEFINE_PRIME5 (lime_astc_decode);
+	DEFINE_PRIME0 (lime_astc_last_error);
+	DEFINE_PRIME0 (lime_astc_ready);
 	DEFINE_PRIME0 (lime_application_create);
 	DEFINE_PRIME2v (lime_application_event_manager_register);
 	DEFINE_PRIME1 (lime_application_exec);
