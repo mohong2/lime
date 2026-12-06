@@ -8,6 +8,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -17,6 +19,30 @@
 #include <vector>
 
 
+#ifdef _WIN32
+
+	#ifndef WIN32_LEAN_AND_MEAN
+		#define WIN32_LEAN_AND_MEAN
+	#endif
+	#ifndef NOMINMAX
+		#define NOMINMAX
+	#endif
+	#include <windows.h>
+
+#elif defined (__linux__) || defined (__ANDROID__)
+
+	#include <sys/resource.h>
+
+#endif
+
+#if defined (__APPLE__) && defined (__has_include)
+	#if __has_include (<pthread/qos.h>)
+		#include <pthread/qos.h>
+		#define LIME_STREAM_HAS_QOS 1
+	#endif
+#endif
+
+
 #ifndef LIME_HASHLINK
 #ifndef __EMSCRIPTEN__
 
@@ -24,12 +50,27 @@
 namespace lime {
 
 
-	// 8192 frames is ~186 ms at 44.1 kHz stereo. Sixteen blocks give roughly
-	// three seconds of slack, which survives a long GC pause or window drag
-	// without a dropout while keeping the resident footprint below 600 KB.
-	static const int STREAM_BLOCK_FRAMES = 8192;
-	static const int STREAM_RING_BUFFERS = 16;
-	static const int STREAM_PREBUFFER_BLOCKS = 3;
+	// 4096 frames is ~93 ms at 44.1 kHz. Thirty-two blocks give roughly
+	// 2.9 seconds of slack (~512 KiB) per stream, which survives a long GC
+	// pause or a level load without a dropout; the small block keeps every
+	// decode burst short so the feeder never holds a core for long.
+	static const int STREAM_BLOCK_FRAMES = 4096;
+	static const int STREAM_RING_BUFFERS = 32;
+	static const int STREAM_PREBUFFER_BLOCKS = 2;
+
+	// At most this many blocks are decoded per wake. A wake is therefore a few
+	// milliseconds of work at worst, and filling the ring after a seek is
+	// spread over several short sleeps instead of one long burst.
+	static const int STREAM_MAX_FILL_PER_WAKE = 4;
+
+	// Upper bound for the sleep between two refills. Without it a stopped or
+	// paused source would leave the feeder asleep across a state change.
+	static const double STREAM_MAX_SLEEP_MS = 250.0;
+
+	// After EOF the feeder only waits for the ring to drain, so it may sleep
+	// for the whole remaining tail (capped so a stalled device is still
+	// noticed within a second).
+	static const double STREAM_EOF_SLEEP_MS = 1000.0;
 
 
 	enum StreamState {
@@ -86,6 +127,31 @@ namespace lime {
 	}
 
 
+	// The feeder decodes ahead of the mixer, so it must never be scheduled in
+	// front of the game or the audio device callback: one tuning thread that
+	// wakes every few dozen milliseconds has no business preempting a frame.
+	// Everything it does it can do a little later; the ring is the buffer that
+	// makes that trade safe.
+	static void SetFeederThreadPriority () {
+
+		#ifdef _WIN32
+
+			SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_BELOW_NORMAL);
+
+		#elif defined (__linux__) || defined (__ANDROID__)
+
+			// On Linux nicing the calling thread only affects that thread.
+			setpriority (PRIO_PROCESS, 0, 10);
+
+		#elif defined (LIME_STREAM_HAS_QOS)
+
+			pthread_set_qos_class_self_np (QOS_CLASS_UTILITY, 0);
+
+		#endif
+
+	}
+
+
 	class StreamSource {
 
 		public:
@@ -101,18 +167,30 @@ namespace lime {
 				sampleRate = 0;
 				totalSamples = 0;
 				threadStarted = false;
-				exiting = false;
+				destroyed.store (false);
+				exiting.store (false);
 				desiredPlaying = false;
 				eof = false;
 				loopsLeft = 0;
 				configuredLoops = 0;
-				state = STREAM_STATE_STOPPED;
-				seekInFlight = false;
-				seekTargetMs = 0;
-				seekSerial = 0;
-				lastPlayedFrame = 0;
-				lastReportedFrame = -1;
-				destroyed = false;
+				queuedFrames = 0;
+				nextWakeValid = false;
+				state.store (STREAM_STATE_STOPPED);
+				seekInFlight.store (false);
+				seekTargetMs.store (0);
+				seekSerial.store (0);
+				lastPlayedFrame.store (0);
+				lastReportedFrame.store (-1);
+				pitchValue.store (1.0f);
+				reschedule.store (false);
+				statWakes = 0;
+				statBlocks = 0;
+				statUnderruns = 0;
+				queueSeqValue = 0;
+				queueSeq.store (0);
+				snapFrontFrame.store (-1);
+				snapQueuedBlocks.store (0);
+				snapLastPlayedFrame.store (0);
 
 				for (int i = 0; i < STREAM_RING_BUFFERS; i++) alBuffers[i] = 0;
 
@@ -129,6 +207,17 @@ namespace lime {
 				totalSamples = decoder->totalSamples;
 				frameBytes = channels * 2;
 				format = (channels == 1) ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+
+				if (sampleRate <= 0) {
+
+					// Nothing can be scheduled without a rate; hand the decoder
+					// back so the caller does not have to know that.
+					this->decoder->Close ();
+					delete this->decoder;
+					this->decoder = NULL;
+					return false;
+
+				}
 
 				// Clear any stale error left by unrelated audio work.
 				while (alGetError () != AL_NO_ERROR) {}
@@ -170,12 +259,12 @@ namespace lime {
 
 			void Destroy () {
 
-				destroyed = true;
+				destroyed.store (true);
 
 				{
 
 					std::lock_guard<std::mutex> lock (commandMutex);
-					exiting = true;
+					exiting.store (true);
 
 				}
 
@@ -220,6 +309,23 @@ namespace lime {
 
 				}
 
+				// Off by default: one line per stream, printed when the stream
+				// is released. It answers the only question a field report can
+				// answer cheaply - did the ring ever run dry? - on platforms
+				// where attaching a profiler is not an option.
+				const char* trace = std::getenv ("SEIUN_STREAM_TRACE");
+
+				if (trace && trace[0] != '\0' && statWakes > 0) {
+
+					double seconds = (double)lastPlayedFrame.load () / (double)(sampleRate > 0 ? sampleRate : 1);
+
+					fprintf (stderr, "[stream] %.1fs  blocks=%lld  wakes=%lld (%.1f/s)  underruns=%lld\n",
+						seconds, (long long)statBlocks, (long long)statWakes,
+						seconds > 0.0 ? (double)statWakes / seconds : 0.0,
+						(long long)statUnderruns);
+
+				}
+
 			}
 
 
@@ -255,8 +361,8 @@ namespace lime {
 
 				if (frame > totalSamples) frame = totalSamples;
 
-				seekTargetMs = (double)frame * 1000.0 / (double)sampleRate;
-				seekInFlight = true;
+				seekTargetMs.store ((double)frame * 1000.0 / (double)sampleRate);
+				seekInFlight.store (true);
 
 				Push (Command (CMD_SEEK, frame, 0, ++seekSerial));
 
@@ -272,16 +378,23 @@ namespace lime {
 
 			void SetPitch (float value) {
 
+				if (!(value > 0.01f)) value = 0.01f;
+
+				pitchValue.store (value);
+
 				if (alSource) alSourcef (alSource, AL_PITCH, value);
+
+				// The feeder sizes its next sleep from the playback rate; nudge
+				// it so a speed change does not wait out the old deadline.
+				reschedule.store (true);
+				commandCv.notify_all ();
 
 			}
 
 
 			float GetPitch () {
 
-				float value = 1.0f;
-				if (alSource) alGetSourcef (alSource, AL_PITCH, &value);
-				return value;
+				return pitchValue.load ();
 
 			}
 
@@ -349,26 +462,63 @@ namespace lime {
 
 				}
 
-				std::lock_guard<std::mutex> lock (queueMutex);
+				int64_t sample = 0;
+				bool resolved = false;
 
-				if (queueInfo.empty ()) {
+				// AL_SAMPLE_OFFSET is measured from the oldest buffer still in
+				// the queue, so it is only meaningful together with the queue
+				// front it was measured against. The feeder publishes that
+				// front under a sequence counter: if it retired a block between
+				// our two reads the sum would be one block short, so retry
+				// instead. Nothing here takes a lock, which keeps a frame from
+				// ever waiting on the decoder (or the other way round).
+				for (int attempt = 0; attempt < 4; attempt++) {
 
-					return (double)lastPlayedFrame.load () * 1000.0 / (double)sampleRate;
+					uint32_t seq1 = queueSeq.load (std::memory_order_acquire);
+
+					if (seq1 & 1u) {
+
+						std::this_thread::yield ();
+						continue;
+
+					}
+
+					int blocks = snapQueuedBlocks.load (std::memory_order_relaxed);
+					int64_t front = snapFrontFrame.load (std::memory_order_relaxed);
+					int64_t played = snapLastPlayedFrame.load (std::memory_order_relaxed);
+					int offset = 0;
+
+					if (blocks > 0 && alSource) {
+
+						offset = ALGetInt (alSource, AL_SAMPLE_OFFSET);
+						if (offset < 0) offset = 0;
+
+					}
+
+					if (queueSeq.load (std::memory_order_acquire) != seq1) {
+
+						std::this_thread::yield ();
+						continue;
+
+					}
+
+					sample = (blocks > 0) ? (front + (int64_t)offset) : played;
+					resolved = true;
+					break;
 
 				}
 
-				int offset = ALGetInt (alSource, AL_SAMPLE_OFFSET);
+				if (!resolved) {
 
-				if (offset < 0) offset = 0;
+					// Extremely unlikely (four spins against a feeder that was
+					// mid-queue-call every time). Report the last position
+					// instead of the last retired block: that one can be a
+					// whole ring behind and would throw the chart backwards.
+					int64_t previous = lastReportedFrame.load (std::memory_order_relaxed);
 
-				// AL_SAMPLE_OFFSET is measured from the first buffer still in
-				// the queue: OpenAL Soft's GetSourceOffset adds the length of
-				// every buffer that precedes the one currently playing, so the
-				// matching base is the oldest queued block. Using the playing
-				// block instead (the AL_BUFFERS_PROCESSED index) counts those
-				// already played blocks twice and throws the song position
-				// forward by a whole block every time the mixer finishes one.
-				int64_t sample = queueInfo.front ().startFrame + (int64_t)offset;
+					sample = (previous >= 0) ? previous : lastPlayedFrame.load (std::memory_order_relaxed);
+
+				}
 
 				if (sample < 0) sample = 0;
 				if (sample > totalSamples) sample = totalSamples;
@@ -377,13 +527,17 @@ namespace lime {
 				// read or a draining queue can move it back. Never report a
 				// smaller position unless the stream really jumped (seek, or a
 				// loop wrap), or the chart stutters on the way back.
-				if (lastReportedFrame >= 0 && sample < lastReportedFrame && lastReportedFrame - sample <= STREAM_BLOCK_FRAMES) {
+				int64_t reported = lastReportedFrame.load (std::memory_order_relaxed);
 
-					sample = lastReportedFrame;
+				if (reported >= 0 && sample < reported && reported - sample <= STREAM_BLOCK_FRAMES) {
+
+					sample = reported;
+
+				} else {
+
+					lastReportedFrame.store (sample, std::memory_order_relaxed);
 
 				}
-
-				lastReportedFrame = sample;
 
 				return (double)sample * 1000.0 / (double)sampleRate;
 
@@ -403,38 +557,57 @@ namespace lime {
 
 					std::lock_guard<std::mutex> lock (commandMutex);
 
-					if (exiting) return;
+					if (exiting.load ()) return;
 
 					commands.push_back (command);
 
 				}
 
-				commandCv.notify_all ();
+				commandCv.notify_one ();
 
 			}
 
 
 			void ThreadLoop () {
-				for (;;) {
+				SetFeederThreadPriority ();
 
-					std::deque<Command> pending;
+				for (;;) {
 
 					{
 
 						std::unique_lock<std::mutex> lock (commandMutex);
 
-						commandCv.wait_for (lock, std::chrono::milliseconds (5), [this] { return exiting || !commands.empty (); });
+						for (;;) {
 
-						if (exiting && commands.empty ()) break;
+							if (exiting.load ()) break;
+							if (!commands.empty ()) break;
 
-						pending.swap (commands);
+							if (reschedule.exchange (false)) ScheduleNextWake ();
+
+							if (!desiredPlaying || state.load () == STREAM_STATE_FINISHED || !nextWakeValid) {
+
+								// Nothing is consuming the queue: sleep until a
+								// command arrives instead of polling.
+								commandCv.wait (lock);
+								continue;
+
+							}
+
+							if (commandCv.wait_until (lock, nextWake) == std::cv_status::timeout) break;
+
+						}
+
+						if (exiting.load () && commands.empty ()) break;
+
+						pendingCommands.swap (commands);
 
 					}
 
 					bool destroy = false;
 
-					for (size_t i = 0; i < pending.size (); i++) {
-						if (Apply (pending[i])) {
+					for (size_t i = 0; i < pendingCommands.size (); i++) {
+
+						if (Apply (pendingCommands[i])) {
 
 							destroy = true;
 							break;
@@ -443,9 +616,13 @@ namespace lime {
 
 					}
 
+					pendingCommands.clear ();
+
 					if (destroy || exiting.load ()) break;
 
 					if (desiredPlaying && state.load () != STREAM_STATE_FINISHED) Pump ();
+
+					ScheduleNextWake ();
 
 				}
 			}
@@ -467,28 +644,22 @@ namespace lime {
 
 						}
 
-						FillQueue (STREAM_PREBUFFER_BLOCKS);
+						FillBlocks (STREAM_PREBUFFER_BLOCKS);
 
-						{
+						if (!queueInfo.empty ()) {
 
-							std::lock_guard<std::mutex> lock (queueMutex);
+							if (ALGetInt (alSource, AL_SOURCE_STATE) != AL_PLAYING) {
 
-							if (!queueInfo.empty ()) {
-
-								if (ALGetInt (alSource, AL_SOURCE_STATE) != AL_PLAYING) {
-
-									alSourcePlay (alSource);
-
-								}
-
-								state = STREAM_STATE_PLAYING;
-
-							} else if (eof) {
-
-								state = STREAM_STATE_FINISHED;
-								lastPlayedFrame = totalSamples;
+								alSourcePlay (alSource);
 
 							}
+
+							state.store (STREAM_STATE_PLAYING);
+
+						} else if (eof) {
+
+							state.store (STREAM_STATE_FINISHED);
+							lastPlayedFrame.store (totalSamples);
 
 						}
 
@@ -509,7 +680,7 @@ namespace lime {
 
 						if (state.load () != STREAM_STATE_FINISHED) {
 
-							state = STREAM_STATE_PAUSED;
+							state.store (STREAM_STATE_PAUSED);
 
 						}
 
@@ -527,9 +698,9 @@ namespace lime {
 
 						eof = false;
 						loopsLeft = configuredLoops;
-						lastPlayedFrame = 0;
-						seekInFlight = false;
-						state = STREAM_STATE_STOPPED;
+						lastPlayedFrame.store (0);
+						seekInFlight.store (false);
+						state.store (STREAM_STATE_STOPPED);
 						break;
 
 					}
@@ -550,39 +721,38 @@ namespace lime {
 							// The decoder refused (corrupt page, truncated file):
 							// keep playing from wherever it stopped instead of
 							// pretending the seek worked.
-							if (command.serial == seekSerial.load ()) seekInFlight = false;
+							if (command.serial == seekSerial.load ()) seekInFlight.store (false);
 							break;
 
 						}
 
 						eof = false;
 						loopsLeft = configuredLoops;
-						lastPlayedFrame = frame;
+						lastPlayedFrame.store (frame);
 
 						if (wasPlaying) {
 
-							FillQueue (STREAM_PREBUFFER_BLOCKS);
-
-							std::lock_guard<std::mutex> lock (queueMutex);
+							FillBlocks (STREAM_PREBUFFER_BLOCKS);
 
 							if (!queueInfo.empty ()) {
 
 								alSourcePlay (alSource);
-								state = STREAM_STATE_PLAYING;
+								state.store (STREAM_STATE_PLAYING);
 
 							} else {
 
-								state = STREAM_STATE_STOPPED;
+								state.store (STREAM_STATE_STOPPED);
 
 							}
 
-						} else if (state.load () == STREAM_STATE_FINISHED) {
+						} else {
 
-							state = STREAM_STATE_STOPPED;
+							// Paused: remember where the next Play will start.
+							PublishQueue ();
 
 						}
 
-						if (command.serial == seekSerial.load ()) seekInFlight = false;
+						if (command.serial == seekSerial.load ()) seekInFlight.store (false);
 						break;
 
 					}
@@ -619,75 +789,173 @@ namespace lime {
 
 				eof = false;
 				loopsLeft = configuredLoops;
-				lastPlayedFrame = frame;
-				seekInFlight = false;
+				lastPlayedFrame.store (frame);
+				seekInFlight.store (false);
+				PublishQueue ();
+
+			}
+
+
+			// Feeder-thread only: decodes up to maxBlocks blocks into free
+			// buffers and pushes them to the source with a single queue call.
+			int FillBlocks (int maxBlocks) {
+
+				if (!decoder || !alSource || maxBlocks <= 0) return 0;
+
+				int slots = STREAM_RING_BUFFERS - (int)queueInfo.size ();
+				int budget = maxBlocks;
+
+				if (budget > slots) budget = slots;
+				if (budget > (int)freeBuffers.size ()) budget = (int)freeBuffers.size ();
+				if (budget > STREAM_MAX_FILL_PER_WAKE) budget = STREAM_MAX_FILL_PER_WAKE;
+
+				if (budget <= 0) return 0;
+
+				ALuint handles[STREAM_MAX_FILL_PER_WAKE];
+				BlockInfo infos[STREAM_MAX_FILL_PER_WAKE];
+				int count = 0;
+
+				while (count < budget) {
+
+					// Destroy () joins this thread; never make it wait out a
+					// whole burst of decoding while the game is switching songs.
+					if (exiting.load (std::memory_order_relaxed)) break;
+
+					ALuint buffer = freeBuffers.back ();
+					freeBuffers.pop_back ();
+
+					int64_t start = decoder->Tell ();
+					int frames = decoder->Read ((int16_t*)blockData.data (), STREAM_BLOCK_FRAMES);
+
+					if (frames <= 0 && loopsLeft > 0 && decoder->Seek (0)) {
+
+						loopsLeft--;
+						eof = false;
+						start = 0;
+						frames = decoder->Read ((int16_t*)blockData.data (), STREAM_BLOCK_FRAMES);
+
+					}
+
+					if (frames <= 0) {
+
+						eof = true;
+						freeBuffers.push_back (buffer);
+						break;
+
+					}
+
+					alBufferData (buffer, format, blockData.data (), frames * frameBytes, sampleRate);
+
+					handles[count] = buffer;
+					infos[count].startFrame = start;
+					infos[count].frames = frames;
+					count++;
+
+					if (frames < STREAM_BLOCK_FRAMES) {
+
+						// The file ended inside this block. Either wrap around
+						// for the next loop (and keep filling) or mark EOF so
+						// the queue drains into FINISHED.
+						if (loopsLeft > 0 && decoder->Seek (0)) {
+
+							loopsLeft--;
+							eof = false;
+							continue;
+
+						}
+
+						eof = true;
+						break;
+
+					}
+
+				}
+
+				if (count > 0) {
+
+					// The write window covers only the bookkeeping and the
+					// queue call: a time query that lands inside it retries
+					// once, it never waits out a decode.
+					QueueWriteBegin ();
+
+					for (int i = 0; i < count; i++) {
+
+						queueInfo.push_back (infos[i]);
+						queuedFrames += infos[i].frames;
+
+					}
+
+					alSourceQueueBuffers (alSource, count, handles);
+
+					QueueWriteEnd ();
+
+				}
+
+				statBlocks += count;
+
+				return count;
 
 			}
 
 
 			void Pump () {
 
-				if (!decoder) return;
+				if (!decoder || !alSource) return;
+
+				statWakes++;
+
 				int processed = ALGetInt (alSource, AL_BUFFERS_PROCESSED);
+
 				if (processed > 0) {
-
-					ALuint freed[STREAM_RING_BUFFERS];
-
-					std::lock_guard<std::mutex> lock (queueMutex);
 
 					if (processed > (int)queueInfo.size ()) processed = (int)queueInfo.size ();
 
 					if (processed > 0) {
 
+						ALuint freed[STREAM_RING_BUFFERS];
+
+						QueueWriteBegin ();
 						alSourceUnqueueBuffers (alSource, processed, freed);
 
 						for (int i = 0; i < processed; i++) {
 
 							BlockInfo info = queueInfo.front ();
 							queueInfo.pop_front ();
-							lastPlayedFrame = info.startFrame + info.frames;
+							queuedFrames -= info.frames;
+							lastPlayedFrame.store (info.startFrame + info.frames);
 							freeBuffers.push_back (freed[i]);
 
 						}
+
+						QueueWriteEnd ();
 
 					}
 
 				}
 
-				FillQueue (STREAM_RING_BUFFERS);
+				FillBlocks (STREAM_MAX_FILL_PER_WAKE);
+
 				int alState = ALGetInt (alSource, AL_SOURCE_STATE);
-				if (alState == AL_STOPPED) {
 
-					bool empty = false;
+				if (state.load () == STREAM_STATE_PLAYING) {
 
-					{
-
-						std::lock_guard<std::mutex> lock (queueMutex);
-						empty = queueInfo.empty ();
-
-					}
-
-					if (empty) {
+					if (queueInfo.empty ()) {
 
 						if (eof) {
 
 							// The queue drained and the decoder has nothing
 							// left. This is the only place FINISHED is set.
-							state = STREAM_STATE_FINISHED;
-							lastPlayedFrame = totalSamples;
-
-						} else if (desiredPlaying) {
-
-							state = STREAM_STATE_FINISHED;
-							lastPlayedFrame = totalSamples;
+							state.store (STREAM_STATE_FINISHED);
+							lastPlayedFrame.store (totalSamples);
 
 						}
 
-					} else if (desiredPlaying) {
+					} else if (alState == AL_STOPPED) {
 
 						// OpenAL stops when its queue starves. If the feeder
 						// had to refill after that, resume from the queued
 						// data instead of leaving a silent source behind.
+						statUnderruns++;
 						alSourcePlay (alSource);
 
 					}
@@ -697,86 +965,85 @@ namespace lime {
 			}
 
 
-			void FillQueue (int maxQueued) {
+			void ScheduleNextWake () {
 
-				if (!decoder) return;
+				if (!desiredPlaying || state.load () == STREAM_STATE_FINISHED || !decoder || sampleRate <= 0) {
 
-				while (!eof && freeBuffers.size () > 0 && ALGetInt (alSource, AL_BUFFERS_QUEUED) < maxQueued) {
-
-					if (!FillOne ()) break;
+					nextWakeValid = false;
+					return;
 
 				}
+
+				double pitch = (double)pitchValue.load ();
+				if (!(pitch > 0.05)) pitch = 1.0;
+				if (pitch > 8.0) pitch = 8.0;
+
+				double blockMs = 1000.0 * (double)STREAM_BLOCK_FRAMES / (double)sampleRate / pitch;
+				double queuedMs = (double)queuedFrames * 1000.0 / (double)sampleRate / pitch;
+
+				double sleepMs;
+
+				if (eof) {
+
+					// The decoder has nothing left. The only remaining event is
+					// the queue draining into FINISHED, so sleep for the audio
+					// that is still queued instead of polling it every block
+					// (and certainly not every millisecond) for three seconds.
+					sleepMs = queuedMs > 1.0 ? queuedMs : 1.0;
+
+					if (sleepMs > STREAM_EOF_SLEEP_MS) sleepMs = STREAM_EOF_SLEEP_MS;
+
+				} else {
+
+					// Refill when one block has been consumed. While the ring
+					// is still being filled the deadline collapses to the
+					// minimum and the missing blocks arrive over a handful of
+					// short wakes.
+					double aheadMs = queuedMs - (double)(STREAM_RING_BUFFERS - 1) * blockMs;
+					sleepMs = aheadMs > 1.0 ? aheadMs : 1.0;
+
+					if (sleepMs > STREAM_MAX_SLEEP_MS) sleepMs = STREAM_MAX_SLEEP_MS;
+
+				}
+
+				nextWake = std::chrono::steady_clock::now () +
+					std::chrono::microseconds ((int64_t)(sleepMs * 1000.0));
+				nextWakeValid = true;
 
 			}
 
 
-			bool FillOne () {
-				ALuint buffer = 0;
+			// The queue head and the mixer offset have to be read as one
+			// value: OpenAL measures AL_SAMPLE_OFFSET from whichever block is
+			// at the head right now. A seqlock gives that without a lock, so
+			// the game thread never waits for the decoder and the decoder
+			// never waits for the game thread. Every mutation of the queue is
+			// bracketed by these two calls; the counter is odd in between.
+			void QueueWriteBegin () {
 
-				{
+				queueSeqValue++;
+				queueSeq.store (queueSeqValue, std::memory_order_release);
+				std::atomic_thread_fence (std::memory_order_release);
 
-					std::lock_guard<std::mutex> lock (queueMutex);
+			}
 
-					if (freeBuffers.empty ()) return false;
 
-					buffer = freeBuffers.back ();
-					freeBuffers.pop_back ();
+			void QueueWriteEnd () {
 
-				}
+				snapFrontFrame.store (queueInfo.empty () ? (int64_t)-1 : queueInfo.front ().startFrame, std::memory_order_relaxed);
+				snapQueuedBlocks.store ((int)queueInfo.size (), std::memory_order_relaxed);
+				snapLastPlayedFrame.store (lastPlayedFrame.load (std::memory_order_relaxed), std::memory_order_relaxed);
 
-				int64_t start = decoder->Tell ();
-				int frames = decoder->Read ((int16_t*)blockData.data (), STREAM_BLOCK_FRAMES);
-				if (frames <= 0 && loopsLeft > 0) {
+				queueSeqValue++;
+				queueSeq.store (queueSeqValue, std::memory_order_release);
 
-					if (decoder->Seek (0)) {
+			}
 
-						loopsLeft--;
-						eof = false;
-						start = 0;
-						frames = decoder->Read ((int16_t*)blockData.data (), STREAM_BLOCK_FRAMES);
 
-					}
+			void PublishQueue () {
 
-				}
-
-				if (frames <= 0) {
-
-					eof = true;
-
-					std::lock_guard<std::mutex> lock (queueMutex);
-					freeBuffers.push_back (buffer);
-					return false;
-
-				}
-				alBufferData (buffer, format, blockData.data (), frames * frameBytes, sampleRate);
-				{
-
-					std::lock_guard<std::mutex> lock (queueMutex);
-					alSourceQueueBuffers (alSource, 1, &buffer);
-
-					BlockInfo info;
-					info.startFrame = start;
-					info.frames = frames;
-					queueInfo.push_back (info);
-
-				}
-
-				if (frames < STREAM_BLOCK_FRAMES) {
-
-					if (loopsLeft > 0 && decoder->Seek (0)) {
-
-						loopsLeft--;
-						eof = false;
-
-					} else {
-
-						eof = true;
-
-					}
-
-				}
-
-				return true;
+				QueueWriteBegin ();
+				QueueWriteEnd ();
 
 			}
 
@@ -784,24 +1051,25 @@ namespace lime {
 			void FlushQueue () {
 
 				if (!alSource) return;
+
+				QueueWriteBegin ();
+
 				alSourceStop (alSource);
 
-				{
+				// Detaching the buffer is the only reliable way to drop buffers
+				// that have been queued but not played yet. It also leaves the
+				// source ready for a fresh queue.
+				alSourcei (alSource, AL_BUFFER, 0);
 
-					std::lock_guard<std::mutex> lock (queueMutex);
+				queueInfo.clear ();
+				freeBuffers.clear ();
+				queuedFrames = 0;
+				lastReportedFrame.store (-1);
 
-					// Detaching the buffer is the only reliable way to drop
-					// buffers that have been queued but not played yet. It
-					// also leaves the source ready for a fresh queue.
-					alSourcei (alSource, AL_BUFFER, 0);
+				for (int i = 0; i < STREAM_RING_BUFFERS; i++) freeBuffers.push_back (alBuffers[i]);
 
-					queueInfo.clear ();
-					freeBuffers.clear ();
-					lastReportedFrame = -1;
+				QueueWriteEnd ();
 
-					for (int i = 0; i < STREAM_RING_BUFFERS; i++) freeBuffers.push_back (alBuffers[i]);
-
-				}
 			}
 
 
@@ -814,34 +1082,50 @@ namespace lime {
 			int sampleRate;
 			int64_t totalSamples;
 			std::vector<uint8_t> blockData;
+
+			// Feeder thread only. Nothing outside ThreadLoop () touches these,
+			// so the queue never needs a lock: the time query reads the
+			// published snapshot above instead.
 			std::vector<ALuint> freeBuffers;
 			std::deque<BlockInfo> queueInfo;
+			std::deque<Command> pendingCommands;
+			int64_t queuedFrames;
+			std::chrono::steady_clock::time_point nextWake;
+			bool nextWakeValid;
+			bool desiredPlaying;
+			bool eof;
+			int loopsLeft;
+			int configuredLoops;
+			long long statWakes;
+			long long statBlocks;
+			long long statUnderruns;
 
 			std::atomic<bool> destroyed;
+			std::atomic<bool> exiting;
+			std::atomic<int> state;
 
 			std::mutex commandMutex;
 			std::condition_variable commandCv;
 			std::deque<Command> commands;
 			std::thread thread;
 			bool threadStarted;
-			std::atomic<bool> exiting;
 
-			std::mutex queueMutex;
-			std::atomic<int> state;
 			std::atomic<bool> seekInFlight;
 			std::atomic<double> seekTargetMs;
 			std::atomic<int> seekSerial;
 			std::atomic<int64_t> lastPlayedFrame;
+			std::atomic<float> pitchValue;
+			std::atomic<bool> reschedule;
 
-			// Guarded by queueMutex: position reported by the previous
-			// GetTimeMs call, used to keep the reported time monotonic.
-			int64_t lastReportedFrame;
+			// Seqlock-protected snapshot of the queue head for GetTimeMs ().
+			uint32_t queueSeqValue;
+			std::atomic<uint32_t> queueSeq;
+			std::atomic<int64_t> snapFrontFrame;
+			std::atomic<int> snapQueuedBlocks;
+			std::atomic<int64_t> snapLastPlayedFrame;
 
-			// Feeder-thread only.
-			bool desiredPlaying;
-			bool eof;
-			int loopsLeft;
-			int configuredLoops;
+			// Readers only; the feeder resets it to -1 when it flushes.
+			std::atomic<int64_t> lastReportedFrame;
 
 	};
 
