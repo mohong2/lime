@@ -127,25 +127,22 @@ namespace lime {
 	}
 
 
-	// The feeder decodes ahead of the mixer, so it must never be scheduled in
-	// front of the game or the audio device callback: one tuning thread that
-	// wakes every few dozen milliseconds has no business preempting a frame.
-	// Everything it does it can do a little later; the ring is the buffer that
-	// makes that trade safe.
+	// Playback commands and queue refills need normal scheduling priority.
+	// Background priority can delay pause, startup and teardown under CPU load.
 	static void SetFeederThreadPriority () {
 
 		#ifdef _WIN32
 
-			SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_BELOW_NORMAL);
+			SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_NORMAL);
 
 		#elif defined (__linux__) || defined (__ANDROID__)
 
 			// On Linux nicing the calling thread only affects that thread.
-			setpriority (PRIO_PROCESS, 0, 10);
+			setpriority (PRIO_PROCESS, 0, 0);
 
 		#elif defined (LIME_STREAM_HAS_QOS)
 
-			pthread_set_qos_class_self_np (QOS_CLASS_UTILITY, 0);
+			pthread_set_qos_class_self_np (QOS_CLASS_USER_INITIATED, 0);
 
 		#endif
 
@@ -338,6 +335,8 @@ namespace lime {
 
 			void Pause () {
 
+				// Stop the mixer immediately, even if the decoder is busy.
+				if (alSource) alSourcePause (alSource);
 				Push (Command (CMD_PAUSE));
 
 			}
@@ -444,6 +443,7 @@ namespace lime {
 			int GetState () {
 
 				if (destroyed.load ()) return STREAM_STATE_STOPPED;
+				if (seekInFlight.load ()) return STREAM_STATE_PAUSED;
 				return state.load ();
 
 			}
@@ -708,6 +708,7 @@ namespace lime {
 					case CMD_SEEK:
 					{
 
+						if (command.serial != seekSerial.load ()) break;
 						int64_t frame = command.frame;
 						if (frame < 0) frame = 0;
 						if (frame > totalSamples) frame = totalSamples;
@@ -741,13 +742,14 @@ namespace lime {
 
 							} else {
 
-								state.store (STREAM_STATE_STOPPED);
+								state.store (eof ? STREAM_STATE_FINISHED : STREAM_STATE_STOPPED);
 
 							}
 
 						} else {
 
 							// Paused: remember where the next Play will start.
+							state.store (STREAM_STATE_PAUSED);
 							PublishQueue ();
 
 						}

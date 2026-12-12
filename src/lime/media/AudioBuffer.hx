@@ -48,6 +48,10 @@ class AudioBuffer
 	 */
 	public var duration(get, never):Int;
 
+	/** Keep decoded PCM available for extraction and waveform rendering. */
+	public var retainData:Bool = true;
+	@:noCompletion private var __dataLength:Int = 0;
+
 	@:noCompletion private var __srcAudio:#if (js && html5) Audio #else Dynamic #end;
 	@:noCompletion private var __srcBuffer:#if lime_cffi ALBuffer #else Dynamic #end;
 	@:noCompletion private var __srcCustom:Dynamic;
@@ -87,6 +91,7 @@ class AudioBuffer
 		__streamPath = null;
 		__streamBytes = null;
 		__streamTotalSamples = 0;
+		__dataLength = 0;
 	}
 
 	/**
@@ -99,8 +104,12 @@ class AudioBuffer
 	 */
 	public function releaseData():Void
 	{
-		data = null;
-		__srcVorbisFile = null;
+		// Release only after a successful upload. Other callers still need PCM.
+		if (__srcBuffer != null && data != null)
+		{
+			__dataLength = data.length;
+			data = null;
+		}
 	}
 
 	/**
@@ -459,9 +468,10 @@ class AudioBuffer
 			return Std.int(__streamTotalSamples / sampleRate * 1000);
 		}
 
-		if (data != null && channels > 0 && bitsPerSample > 0)
+		var byteLength = data != null ? data.length : __dataLength;
+		if (byteLength > 0 && channels > 0 && bitsPerSample > 0)
 		{
-			var samples = (data.length * 8) / (channels * bitsPerSample);
+			var samples = (byteLength * 8.0) / (channels * bitsPerSample);
 			if (sampleRate > 0) return Std.int(samples / sampleRate * 1000);
 		}
 

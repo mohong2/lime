@@ -40,6 +40,7 @@ class NativeAudioSource
 	private var loops:Int;
 	private var parent:AudioSource;
 	private var playing:Bool;
+	private var pausedTime:Int = 0;
 	private var position:Vector4;
 	private var samples:Int;
 	private var stream:Bool;
@@ -121,9 +122,14 @@ class NativeAudioSource
 				return;
 			}
 
-			// The native source could not be created (out of OpenAL buffers,
-			// unreadable file). Keep the reported length honest and stay inert.
-			samples = parent.buffer.__streamTotalSamples;
+			// A stream descriptor has no PCM. Decode a private fallback if source
+			// creation fails, so SoundChannel can still use the regular backend.
+			var fallback = parent.buffer.__streamPath != null
+				? lime.media.AudioBuffer.fromFile(parent.buffer.__streamPath)
+				: lime.media.AudioBuffer.fromBytes(parent.buffer.__streamBytes);
+			if (fallback == null) return;
+			fallback.retainData = parent.buffer.retainData;
+			parent.buffer = fallback;
 		}
 		#end
 
@@ -173,25 +179,23 @@ class NativeAudioSource
 		}
 		else
 		{
-			if (parent.buffer.data == null)
-			{
-				// Streaming descriptor whose native source could not be
-				// created (for example, OpenAL ran out of buffers). Stay inert
-				// instead of dereferencing a null PCM array.
-				return;
-			}
-
 			if (parent.buffer.__srcBuffer == null)
 			{
-				parent.buffer.__srcBuffer = AL.createBuffer();
-
-				if (parent.buffer.__srcBuffer != null)
+				if (parent.buffer.data == null || format == 0) return;
+				var buffer = AL.createBuffer();
+				if (buffer == null) return;
+				AL.bufferData(buffer, format, parent.buffer.data, parent.buffer.data.length, parent.buffer.sampleRate);
+				if (AL.getBufferi(buffer, AL.SIZE) != parent.buffer.data.length)
 				{
-					AL.bufferData(parent.buffer.__srcBuffer, format, parent.buffer.data, parent.buffer.data.length, parent.buffer.sampleRate);
+					AL.deleteBuffer(buffer);
+					return;
 				}
+				parent.buffer.__srcBuffer = buffer;
+				parent.buffer.__dataLength = parent.buffer.data.length;
+				if (!parent.buffer.retainData) parent.buffer.releaseData();
 			}
 
-			dataLength = parent.buffer.data.length;
+			dataLength = parent.buffer.data != null ? parent.buffer.data.length : parent.buffer.__dataLength;
 
 			handle = AL.createSource();
 
@@ -273,7 +277,7 @@ class NativeAudioSource
 		}
 		else
 		{
-			var time = completed ? 0 : getCurrentTime();
+			var time = completed ? 0 : pausedTime;
 
 			setCurrentTime(time);
 		}
@@ -281,6 +285,7 @@ class NativeAudioSource
 
 	public function pause():Void
 	{
+		if (streamHandle < 0) pausedTime = getCurrentTime();
 		playing = false;
 
 		if (streamHandle >= 0)
@@ -527,6 +532,7 @@ class NativeAudioSource
 		}
 		else if (handle != null)
 		{
+			if (!playing) return pausedTime;
 			if (stream)
 			{
 				var time = (Std.int(bufferTimeBlocks[0] * 1000) + Std.int(AL.getSourcef(handle, AL.SEC_OFFSET) * 1000)) - parent.offset;
@@ -564,6 +570,9 @@ class NativeAudioSource
 			return value;
 		}
 
+		value = Std.int(Math.max(0, Math.min(value, getLength())));
+		pausedTime = value;
+
 		// `setCurrentTime()` has side effects and is never safe to skip.
 		/* if (value == getCurrentTime())
 		{
@@ -595,9 +604,9 @@ class NativeAudioSource
 				if (secondOffset > totalSeconds) secondOffset = totalSeconds;
 
 				var ratio = (secondOffset / totalSeconds);
-				var totalOffset = Std.int(dataLength * ratio);
-
-				AL.sourcei(handle, AL.BYTE_OFFSET, totalOffset);
+				var frameOffset = Std.int(samples * ratio);
+				if (frameOffset >= samples && samples > 0) frameOffset = samples - 1;
+				AL.sourcei(handle, AL.SAMPLE_OFFSET, frameOffset);
 				if (playing) AL.sourcePlay(handle);
 			}
 		}
@@ -619,8 +628,9 @@ class NativeAudioSource
 			}
 			else
 			{
-				playing = false;
-				completed = true;
+				// Keep completion asynchronous, as for normal end-of-buffer playback.
+				timer = new Timer(1);
+				timer.run = timer_onRun;
 			}
 		}
 
